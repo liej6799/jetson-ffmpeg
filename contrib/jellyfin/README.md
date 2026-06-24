@@ -10,7 +10,12 @@ path is NVMPI (this repo). But NVMPI is *not a drop-in ffmpeg encoder* — it ig
 options that Jellyfin relies on. This `contrib/jellyfin/` shim bridges that gap.
 
 Tested on: original **Jetson Nano**, L4T **R32.7.6** (JetPack 4.6.x), native **Jellyfin 10.8.13**,
-ffmpeg **6.0** + this repo's `libnvmpi`. HEVC→H.264 720p at ~9× realtime, playing in a Chrome browser.
+ffmpeg **6.0** + this repo's `libnvmpi`. Full HW (NVDEC decode + NVENC encode): 720p30 ~9× realtime,
+1080p60→1080p30 ~2.8× realtime, both playing in a Chrome browser.
+
+> This branch also carries a **decoder source fix** (negative-PTS / B-frame HEVC) — see *Decoder fix*
+> below. Without it, HW-decoding clips with B-frames (negative PTS) produced garbage timestamps and
+> 1-frame HLS segments (black screen). It is required for the shim's HW-decode path to work generally.
 
 ## Why a shim (root-cause analysis)
 
@@ -24,8 +29,9 @@ encoder behaved like libx264. NVMPI does not, in five ways — each handled by t
 | 3 | ignores `-b:v` when only `-maxrate` is given | very low bitrate / bad quality | copy `-maxrate` into `-b:v` |
 | 4 | advertises **H.264 Level 5.1** regardless of resolution | playlist `CODECS=avc1.…` declares ≤4.1, so the browser's **MSE rejects every segment** (player loops/stalls) | cap level (`-level 41`) |
 | 5 | **ignores `-force_key_frames`**, uses a fixed ~50-frame GOP | segment duration (3.33 s) ≠ playlist `EXTINF` (3.0 s); player stalls ~1.6 s in at the mid-segment IDR | force `-g = hls_time × fps` so keyframes land on segment boundaries |
+| 6 | `-level` can't go below the resolution minimum (e.g. 1080p**60** needs L4.2 > declared L4.1) | MSE rejects segments | cap fps to `MAXFPS` (default 30) so 1080p stays at L4.0/4.1 — also halves decode/encode load |
 
-(#4 and #5 are the subtle ones — the same NVMPI bitstream plays fine in a plain `hls.js` page because
+(#4–#6 are the subtle ones — the same NVMPI bitstream plays fine in a plain `hls.js` page because
 that does no codec-string/EXTINF check; only Jellyfin's MSE-based player is strict.)
 
 The timestamp offset that NVMPI adds is **not** a problem — stock software libx264 under Jellyfin has
@@ -87,10 +93,25 @@ ffprobe -v error -select_streams v:0 -show_entries stream=level -of csv=p=0 seg0
 - Realistically ~1 simultaneous transcode (single NVENC/NVDEC block + weak CPU).
 - `jellyfin` user must be in the `video` group (the installer does this) for `/dev/nvhost-*` access.
 
+## Decoder fix (negative PTS / B-frame HEVC) — included on this branch
+
+`nvPacket.pts` is `unsigned long`, and libnvmpi packs the PTS into a V4L2 `timeval` and reads it back
+with **unsigned** arithmetic (`tv_sec * 1000000UL`). HEVC with B-frames has **negative** PTS in decode
+order (e.g. `-79997, …, 0`), which wraps to a huge garbage value → the muxer cuts an HLS segment after
+every single frame → black screen. (H.264 / B-frame-free clips have non-negative PTS, so it went
+unnoticed.)
+
+Fix in this branch:
+- `libavcodec/nvmpi_dec.c` (via `ffmpeg_dev/common/libavcodec/`): bias the PTS positive before handing
+  it to libnvmpi (`packet.pts = avpkt->pts + NVMPI_PTS_BIAS`) and subtract the bias on output — the
+  V4L2 timeval then only ever carries non-negative values.
+- `src/nvmpi_dec.cpp`: signed recombine (`(int64_t)tv_sec * 1000000LL + tv_usec`) and normalize a
+  negative `tv_usec`, so the round-trip is correct for any PTS.
+
 ## A cleaner future fix (upstream, not done here)
 
-The shim works around NVMPI from outside. The *proper* fixes belong in this repo's encoder
-(`nvmpi_enc.c` / `src/nvmpi_enc.cpp`): honor `-force_key_frames` (force an IDR when
+The shim still works around the *encoder* from outside. The proper encoder-side fixes would be in
+`nvmpi_enc.c` / `src/nvmpi_enc.cpp`: honor `-force_key_frames` (force an IDR when
 `frame->pict_type == AV_PICTURE_TYPE_I`) and auto-select the minimum H.264/HEVC level from the
-resolution/bitrate instead of defaulting high. With those, NVMPI would be a true drop-in encoder and
-no shim would be needed.
+resolution/bitrate instead of defaulting high. With those, the GOP and level shim steps (#4–#6) would
+be unnecessary.
