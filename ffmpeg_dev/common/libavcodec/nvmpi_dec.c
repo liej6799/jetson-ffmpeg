@@ -128,6 +128,8 @@ static int nvmpi_close(AVCodecContext *avctx)
 }
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
+#define NVMPI_PTS_BIAS 10000000000LL  /* keep pts non-negative: nvPacket.pts is unsigned & V4L2 timeval can't carry negatives (B-frame HEVC has negative PTS) */
+
 static int nvmpi_decode(AVCodecContext *avctx, AVFrame *data, int *got_frame, AVPacket *avpkt)
 #else
 static int nvmpi_decode(AVCodecContext *avctx, void *data, int *got_frame, AVPacket *avpkt)
@@ -145,7 +147,7 @@ static int nvmpi_decode(AVCodecContext *avctx, void *data, int *got_frame, AVPac
 	{
 		packet.payload_size=avpkt->size;
 		packet.payload=avpkt->data;
-		packet.pts=avpkt->pts;
+		packet.pts=(avpkt->pts==AV_NOPTS_VALUE)?NVMPI_PTS_BIAS:(unsigned long)(avpkt->pts+NVMPI_PTS_BIAS);
 
 		res=nvmpi_decoder_put_packet(nvmpi_context->ctx,&packet);
 		if(res < 0)
@@ -173,7 +175,7 @@ static int nvmpi_decode(AVCodecContext *avctx, void *data, int *got_frame, AVPac
 	}
 
 	bufFrame->format=AV_PIX_FMT_YUV420P;
-	bufFrame->pts=_nvframe.timestamp;
+	bufFrame->pts=(int64_t)_nvframe.timestamp-NVMPI_PTS_BIAS;
 	bufFrame->pkt_dts = AV_NOPTS_VALUE;
 	av_frame_move_ref(frame, bufFrame);
 	

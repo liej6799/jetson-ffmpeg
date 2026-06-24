@@ -498,7 +498,7 @@ void dec_capture_loop_fcn(void *arg)
 				ret = NvBufferTransform(dec_buffer->planes[0].fd, fb->dst_dma_fd, &(ctx->transform_params));
 #endif
 				TEST_ERROR(ret==-1, "Transform failed",ret);
-				fb->timestamp = (v4l2_buf.timestamp.tv_usec % 1000000) + (v4l2_buf.timestamp.tv_sec * 1000000UL);
+				fb->timestamp = (int64_t)v4l2_buf.timestamp.tv_usec + (int64_t)v4l2_buf.timestamp.tv_sec * 1000000LL;
 				
 				ctx->framePool->qFilledBuf(fb);
 			}
@@ -517,7 +517,7 @@ void dec_capture_loop_fcn(void *arg)
 						ret = NvBufferTransform(dec_buffer->planes[0].fd, fb->dst_dma_fd, &(ctx->transform_params));
 #endif
 						TEST_ERROR(ret==-1, "Transform failed",ret);
-						fb->timestamp = (v4l2_buf.timestamp.tv_usec % 1000000) + (v4l2_buf.timestamp.tv_sec * 1000000UL);
+						fb->timestamp = (int64_t)v4l2_buf.timestamp.tv_usec + (int64_t)v4l2_buf.timestamp.tv_sec * 1000000LL;
 						
 						ctx->framePool->qFilledBuf(fb);
 						break;
@@ -646,6 +646,7 @@ int nvmpi_decoder_put_packet(nvmpictx* ctx,nvPacket* packet)
 	v4l2_buf.flags |= V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	v4l2_buf.timestamp.tv_sec = packet->pts / 1000000;
 	v4l2_buf.timestamp.tv_usec = packet->pts % 1000000;
+	if (v4l2_buf.timestamp.tv_usec < 0) { v4l2_buf.timestamp.tv_usec += 1000000; v4l2_buf.timestamp.tv_sec -= 1; }
 
 	ret = ctx->dec->output_plane.qBuffer(v4l2_buf, NULL);
 	if (ret < 0)
